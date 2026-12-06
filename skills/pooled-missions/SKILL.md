@@ -15,7 +15,8 @@ description: >
   remediation, quality gates with their own pool doctrine) — defer to it.
   Do NOT use for single-scope work one agent handles alone, or when the
   user asks for a foreground interactive task.
-version: 1.0.0
+metadata:
+  version: 1.1.0
 ---
 
 # pooled-missions
@@ -88,9 +89,10 @@ actionable error; the degraded fallback is below.
      the scope count (a small mission gets a small pool — never idle slots
      held against no work).
 
-3. **Init the run dir and DB.** Never reuse a previous run's dir:
+3. **Init the run dir and DB.** Never reuse a previous run's dir. The run
+   dir lives in `/tmp`, never in `~/.agents` or the target project:
    ```sh
-   S=~/.agents/scratch/$(basename "$PWD")-pool-$(shuf -i 100000-999999 -n 1)
+   S=/tmp/$(basename "$PWD")-pool-$(shuf -i 100000-999999 -n 1)
    # fallback suffix: $(printf '%06d' $((RANDOM % 1000000)))
    mkdir -p "$S"
    "$DBCTL" init "$S/mission.db"
@@ -132,27 +134,44 @@ actionable error; the degraded fallback is below.
    - Never commit; never delete anything — unsolicited files move to
      `$S/orphans/` after their diff is saved ("park, never delete").
 
-6. **Run the pool.** Spawn ONLY background subagents — never foreground,
-   never a swarm-launcher. Record every spawned agent id: `scope-claim`
-   takes it, and for spawn-before-claim record the id in an `event` row so
-   the DB is the restart-safe agent↔scope map. Hold the pool at N; on every
+6. **Write reusable prompt files to `$S/prompts/` before spawning.** Each
+   distinct worker role gets ONE prompt file containing the full
+   instructions with `{{VARS}}` placeholders for everything that varies —
+   at minimum `{{DB}}`, `{{RUN_DIR}}`, `{{SCOPE}}`, `{{PROJECT_ROOT}}`,
+   plus per-mission vars (e.g. `{{GATE_CMD}}`, `{{HELPER_PATH}}`). The
+   file must be executable by a fresh agent holding nothing but the file
+   and its bound vars: reference the protocol, the scope's item list, and
+   the exact done criteria; never reference conversation history.
+   Regenerate or add files only before the affected workers spawn.
+
+7. **Spawn workers with one-line prompts.** Every subagent prompt is a
+   single line binding the prompt file and its vars — no mission content
+   inline:
+   ```
+   Read {{RUN_DIR}}/prompts/worker.md and execute it exactly with
+   DB={{DB}} RUN_DIR={{RUN_DIR}} SCOPE={{scope}} PROJECT_ROOT={{root}}
+   ```
+   Spawn ONLY background subagents — never foreground, never a
+   swarm-launcher. Record every spawned agent id: `scope-claim` takes it,
+   and for spawn-before-claim record the id in an `event` row so the DB
+   is the restart-safe agent↔scope map. Hold the pool at N; on every
    completion, read the output, cross-check the DB (a "completion" whose
    scope row did not advance is a stalled agent — resume it via its agent
    id), then refill the slot immediately. Prioritized refill: failed
    scopes needing redispatch first, pending scopes second. When every
    scope is `done` or terminally closed, the pool is finished.
 
-7. **Recover, never redo.** Interrupted, failed, or turn-ended-early
-   workers are resumed via `Agent(resume=<agent-id>)`; the DB is the source
-   of truth — claims recorded `in_work` stay claimed, and a resumed worker
-   redoes at most its last unobserved action. Log every resume in
-   `events`. A worker that goes off-brief — editing items outside its
-   scope, building unsolicited features — is a drift case, not a resume
-   case: stop it through the harness's task-stop mechanism, and redispatch
-   a FRESH agent carrying only the DB rows for that scope; never re-resume
-   a drifted context.
+8. **Recover, never redo.** Interrupted, failed, or turn-ended-early
+   workers are resumed via `Agent(resume=<agent-id>)`; the DB is the
+   source of truth — claims recorded `in_work` stay claimed, and a
+   resumed worker redoes at most its last unobserved action. Log every
+   resume in `events`. A worker that goes off-brief — editing items
+   outside its scope, building unsolicited features — is a drift case,
+   not a resume case: stop it through the harness's task-stop mechanism,
+   and redispatch a FRESH agent carrying only the DB rows for that scope;
+   never re-resume a drifted context.
 
-8. **Out-of-band writer watch.** When a scope's gate keeps failing on
+9. **Out-of-band writer watch.** When a scope's gate keeps failing on
    items no scope owns, do not assume in-flight pool work: checksum-watch
    the tree twice ~45s apart
    (`find <tree> -type f -newermt <t0> | xargs md5sum`). If it still moves
@@ -162,24 +181,24 @@ actionable error; the degraded fallback is below.
    using, then park (move, never delete) rogue files into `$S/orphans/`
    after saving a per-file diff.
 
-9. **Final verification.** Run the mission's acceptance gate with the exit
-   code captured explicitly — piping to `tail` masks it:
-   ```sh
-   <gate> > "$S/final.log" 2>&1; echo EXIT=$?
-   ```
-   Code missions: the project's own build/test suite. Non-code missions:
-   the validator, spot-check pass, or review the mission defined at
-   intake. A gate that cannot run is a red exit, never a silent pass. A
-   linker/signal/Bus-error failure is environment-first: check disk
-   (`df -h`) before suspecting the work.
+10. **Final verification.** Run the mission's acceptance gate with the exit
+    code captured explicitly — piping to `tail` masks it:
+    ```sh
+    <gate> > "$S/final.log" 2>&1; echo EXIT=$?
+    ```
+    Code missions: the project's own build/test suite. Non-code missions:
+    the validator, spot-check pass, or review the mission defined at
+    intake. A gate that cannot run is a red exit, never a silent pass. A
+    linker/signal/Bus-error failure is environment-first: check disk
+    (`df -h`) before suspecting the work.
 
-10. **Report.** Deliver the consolidated report: a per-scope completion
+11. **Report.** Deliver the consolidated report: a per-scope completion
     table, every recorded task with its resolution, the failure/wontfix
     rationales, anything left open for the user, and `$S/mission.db` as the
     complete ledger. Recommend a next step (APPROVE / RE-RUN OPEN SCOPES /
     NEEDS DECISIONS).
 
-11. **Commit only on explicit request.** Conventional commits, explicit
+12. **Commit only on explicit request.** Conventional commits, explicit
     paths only (never stage-all), deletions and new files staged
     deliberately, never push unasked.
 
